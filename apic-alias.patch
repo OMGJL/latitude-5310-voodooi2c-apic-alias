@@ -1,0 +1,336 @@
+diff --git a/VoodooI2CHID/VoodooI2CHIDDevice.cpp b/VoodooI2CHID/VoodooI2CHIDDevice.cpp
+index 9a4edbb..80c549c 100644
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.cpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.cpp
+@@ -205,6 +205,11 @@ void VoodooI2CHIDDevice::interruptOccured(OSObject* owner, IOInterruptEventSourc
+         return;
+ 
+     command_gate->attemptAction(OSMemberFunctionCast(IOCommandGate::Action, this, &VoodooI2CHIDDevice::getInputReport));
++
++    if (apic_alias) {
++        alias_irq_count++;
++        drainAlias();
++    }
+ }
+ 
+ VoodooI2CHIDDevice* VoodooI2CHIDDevice::probe(IOService* provider, SInt32* score) {
+@@ -255,6 +260,8 @@ void VoodooI2CHIDDevice::releaseResources() {
+ 
+     stopInterrupt();
+ 
++    teardownApicAlias();
++
+     if (interrupt_simulator) {
+         work_loop->removeEventSource(interrupt_simulator);
+         OSSafeReleaseNULL(interrupt_simulator);
+@@ -481,6 +488,10 @@ bool VoodooI2CHIDDevice::handleStart(IOService* provider) {
+ 
+         work_loop->addEventSource(interrupt_simulator);
+     }
++
++    if (interrupt_source)
++        setupApicAlias();
++
+     startInterrupt();
+ 
+     lookupQuirks();
+@@ -645,6 +656,15 @@ void VoodooI2CHIDDevice::startInterrupt() {
+         interrupt_simulator->enable();
+     } else if (interrupt_source) {
+         interrupt_source->enable();
++        if (apic_alias) {
++            // AppleAPIC has now programmed RTE k; alias RTE 51 onto it before any reset is sent.
++            if (programApicAlias()) {
++                drain_timer->setTimeoutMS(1);  // catch a line that was already low (no edge)
++            } else {
++                IOLog("%s::%s APIC alias: programming failed, alias disabled\n", getName(), name);
++                apic_alias = false;
++            }
++        }
+     }
+     is_interrupt_started = true;
+ }
+@@ -657,7 +677,228 @@ void VoodooI2CHIDDevice::stopInterrupt() {
+     if (interrupt_simulator) {
+         interrupt_simulator->disable();
+     } else if (interrupt_source) {
++        if (apic_alias) {
++            if (drain_timer)
++                drain_timer->cancelTimeout();
++            maskApicAlias();
++        }
+         interrupt_source->disable();
+     }
+     is_interrupt_started = false;
+ }
++
++/* ======================================================================
++ * APIC alias mode — see VoodooI2CHIDDevice.hpp for the rationale.
++ * Only enabled for the Dell ALPS touchpad (HID name DELL099F) when ACPI gave it an
++ * IOAPIC input below 48 and the GPIO pad is routed to an IOAPIC input >= 48.
++ * ====================================================================== */
++
++#define ALIAS_HID_NAME          "DELL099F"
++#define ALIAS_IOAPIC_PHYS       0xFEC00000ULL   // IOAPIC 0 (ACPI MADT)
++#define ALIAS_PAD_DW0_PHYS      0xFD6E07C0ULL   // SBREG 0xFD000000 + port 0x6E + PADCFG GPP_B3
++#define ALIAS_MAX_READS         16
++#define ALIAS_RECHECK_MS        1
++#define ALIAS_WATCHDOG_MS       250
++
++#define RTE_LO(n)               (0x10 + 2 * (n))
++#define RTE_HI(n)               (0x11 + 2 * (n))
++#define RTE_MASKED              (1U << 16)
++#define RTE_LEVEL               (1U << 15)
++#define RTE_ACTIVE_LOW          (1U << 13)
++#define RTE_KEEP_MASK           0x00000FFFU     // vector, delivery mode, destination mode
++
++UInt32 VoodooI2CHIDDevice::ioapicRead(UInt32 reg) {
++    ioapic_regs[0] = reg;           // IOREGSEL
++    return ioapic_regs[4];          // IOWIN (offset 0x10)
++}
++
++void VoodooI2CHIDDevice::ioapicWrite(UInt32 reg, UInt32 value) {
++    ioapic_regs[0] = reg;
++    ioapic_regs[4] = value;
++}
++
++void VoodooI2CHIDDevice::setupApicAlias() {
++    apic_alias = false;
++
++    if (strcmp(name, ALIAS_HID_NAME) != 0)
++        return;
++
++    OSString* mode = OSDynamicCast(OSString, api->getProperty("Interrupt Mode"));
++    if (!mode || !mode->isEqualTo("APIC")) {
++        IOLog("%s::%s APIC alias: nub is not in APIC mode, alias not used\n", getName(), name);
++        return;
++    }
++
++    OSArray* specs = OSDynamicCast(OSArray, acpi_device->getProperty(gIOInterruptSpecifiersKey));
++    OSData* spec = specs ? OSDynamicCast(OSData, specs->getObject(0)) : NULL;
++    if (!spec || spec->getLength() < 4) {
++        IOLog("%s::%s APIC alias: no interrupt specifier\n", getName(), name);
++        return;
++    }
++    alias_src_gsi = *reinterpret_cast<const UInt32*>(spec->getBytesNoCopy());
++    if (alias_src_gsi < 16 || alias_src_gsi > 0x2f) {
++        IOLog("%s::%s APIC alias: unexpected source GSI %u\n", getName(), name, alias_src_gsi);
++        return;
++    }
++
++    IOMemoryDescriptor* md = IOMemoryDescriptor::withPhysicalAddress(ALIAS_PAD_DW0_PHYS, 8, kIODirectionIn);
++    if (md) {
++        pad_map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
++        md->release();
++    }
++    md = IOMemoryDescriptor::withPhysicalAddress(ALIAS_IOAPIC_PHYS, 0x20, kIODirectionInOut);
++    if (md) {
++        ioapic_map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
++        md->release();
++    }
++    if (!pad_map || !ioapic_map) {
++        IOLog("%s::%s APIC alias: MMIO mapping failed\n", getName(), name);
++        teardownApicAlias();
++        return;
++    }
++    pad_dw0 = reinterpret_cast<volatile UInt32*>(pad_map->getVirtualAddress());
++    ioapic_regs = reinterpret_cast<volatile UInt32*>(ioapic_map->getVirtualAddress());
++
++    UInt32 dw0 = pad_dw0[0];
++    UInt32 dw1 = pad_dw0[1];
++    alias_dst_gsi = dw1 & 0x7F;                       // PADCFG DW1 INTSEL
++
++    ioapic_lock = IOSimpleLockAlloc();
++    UInt32 mre = 0;
++    if (ioapic_lock) {
++        IOInterruptState is = IOSimpleLockLockDisableInterrupt(ioapic_lock);
++        mre = (ioapicRead(0x01) >> 16) & 0xFF;        // IOAPIC version: max redirection entry
++        IOSimpleLockUnlockEnableInterrupt(ioapic_lock, is);
++    }
++
++    IOLog("%s::%s APIC alias: pad DW0=0x%08x DW1=0x%08x src GSI %u -> dst GSI %u, IOAPIC MRE %u\n",
++          getName(), name, dw0, dw1, alias_src_gsi, alias_dst_gsi, mre);
++
++    if (!ioapic_lock || !(dw0 & (1U << 20)) || alias_dst_gsi < 48 || alias_dst_gsi > mre) {
++        IOLog("%s::%s APIC alias: sanity check failed (IOxAPIC route %u), alias not used\n",
++              getName(), name, (dw0 >> 20) & 1);
++        teardownApicAlias();
++        return;
++    }
++
++    drain_timer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &VoodooI2CHIDDevice::drainTimerFired));
++    if (!drain_timer || work_loop->addEventSource(drain_timer) != kIOReturnSuccess) {
++        IOLog("%s::%s APIC alias: could not create drain timer\n", getName(), name);
++        OSSafeReleaseNULL(drain_timer);
++        teardownApicAlias();
++        return;
++    }
++
++    apic_alias = true;
++    setProperty("apic-alias", kOSBooleanTrue);
++    setProperty("apic-alias-src-gsi", alias_src_gsi, 32);
++    setProperty("apic-alias-dst-gsi", alias_dst_gsi, 32);
++}
++
++bool VoodooI2CHIDDevice::programApicAlias() {
++    if (!ioapic_regs || !ioapic_lock)
++        return false;
++
++    bool ok = false;
++    UInt32 lo_k = 0, hi_k = 0, lo_new = 0;
++
++    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
++        IOInterruptState is = IOSimpleLockLockDisableInterrupt(ioapic_lock);
++
++        lo_k = ioapicRead(RTE_LO(alias_src_gsi));
++        hi_k = ioapicRead(RTE_HI(alias_src_gsi));
++
++        UInt32 vector = lo_k & 0xFF;
++        UInt32 delivery = (lo_k >> 8) & 0x7;
++        bool remappable = (hi_k >> 16) & 1;            // RTE bit 48: interrupt-remapping format
++
++        if (vector < 0x10 || delivery != 0 || remappable) {
++            IOSimpleLockUnlockEnableInterrupt(ioapic_lock, is);
++            IOLog("%s::%s APIC alias: RTE %u not usable (lo 0x%08x hi 0x%08x)\n", getName(), name, alias_src_gsi, lo_k, hi_k);
++            return false;
++        }
++
++        // active-low, edge-triggered, same vector/destination as RTE k
++        lo_new = (lo_k & RTE_KEEP_MASK) | RTE_ACTIVE_LOW;
++
++        ioapicWrite(RTE_LO(alias_dst_gsi), lo_new | RTE_MASKED);   // mask while updating
++        ioapicWrite(RTE_HI(alias_dst_gsi), hi_k);
++        ioapicWrite(RTE_LO(alias_dst_gsi), lo_new);
++        ioapicWrite(RTE_LO(alias_src_gsi), lo_k | RTE_MASKED);     // silence the spare input
++
++        UInt32 rb_lo = ioapicRead(RTE_LO(alias_dst_gsi));
++        UInt32 rb_hi = ioapicRead(RTE_HI(alias_dst_gsi));
++        UInt32 rb_k = ioapicRead(RTE_LO(alias_src_gsi));
++
++        IOSimpleLockUnlockEnableInterrupt(ioapic_lock, is);
++
++        // Delivery status (bit 12) and remote IRR (bit 14) are read-only; ignore them.
++        ok = ((rb_lo & ~0x5000U) == lo_new) && (rb_hi == hi_k) && (rb_k & RTE_MASKED);
++    }
++
++    IOLog("%s::%s APIC alias: RTE %u lo 0x%08x hi 0x%08x -> RTE %u lo 0x%08x (%s)\n",
++          getName(), name, alias_src_gsi, lo_k, hi_k, alias_dst_gsi, lo_new, ok ? "ok" : "verify failed");
++    return ok;
++}
++
++void VoodooI2CHIDDevice::maskApicAlias() {
++    if (!ioapic_regs || !ioapic_lock || !alias_dst_gsi)
++        return;
++    IOInterruptState is = IOSimpleLockLockDisableInterrupt(ioapic_lock);
++    UInt32 lo = ioapicRead(RTE_LO(alias_dst_gsi));
++    ioapicWrite(RTE_LO(alias_dst_gsi), lo | RTE_MASKED);
++    IOSimpleLockUnlockEnableInterrupt(ioapic_lock, is);
++}
++
++bool VoodooI2CHIDDevice::aliasLineAsserted() {
++    // GPIORXSTATE (bit 1) is the raw pad level, unaffected by RXINV. The line is active-low.
++    return pad_dw0 && ((pad_dw0[0] & 0x2) == 0);
++}
++
++void VoodooI2CHIDDevice::drainAlias() {
++    if (!apic_alias || !awake)
++        return;
++
++    UInt32 reads = 0;
++    while (reads < ALIAS_MAX_READS && aliasLineAsserted()) {
++        command_gate->attemptAction(OSMemberFunctionCast(IOCommandGate::Action, this, &VoodooI2CHIDDevice::getInputReport));
++        reads++;
++    }
++    alias_drain_reads += reads;
++
++    // Still low after the cap: yield the work loop briefly and continue; otherwise arm the slow watchdog.
++    drain_timer->setTimeoutMS(aliasLineAsserted() ? ALIAS_RECHECK_MS : ALIAS_WATCHDOG_MS);
++}
++
++void VoodooI2CHIDDevice::drainTimerFired(OSObject* owner, IOTimerEventSource* timer) {
++    if (!apic_alias || !awake)
++        return;
++
++    static UInt32 ticks = 0;
++    if ((++ticks & 0x1F) == 0) {   // refresh diagnostics every ~8 s of idle watchdog ticks
++        setProperty("apic-alias-irqs", alias_irq_count, 32);
++        setProperty("apic-alias-drain-reads", alias_drain_reads, 32);
++    }
++
++    drainAlias();
++}
++
++void VoodooI2CHIDDevice::teardownApicAlias() {
++    if (drain_timer) {
++        drain_timer->cancelTimeout();
++        if (work_loop)
++            work_loop->removeEventSource(drain_timer);
++        OSSafeReleaseNULL(drain_timer);
++    }
++    if (apic_alias)
++        maskApicAlias();
++    apic_alias = false;
++    pad_dw0 = NULL;
++    ioapic_regs = NULL;
++    OSSafeReleaseNULL(pad_map);
++    OSSafeReleaseNULL(ioapic_map);
++    if (ioapic_lock) {
++        IOSimpleLockFree(ioapic_lock);
++        ioapic_lock = NULL;
++    }
++}
+diff --git a/VoodooI2CHID/VoodooI2CHIDDevice.hpp b/VoodooI2CHID/VoodooI2CHIDDevice.hpp
+index e720658..97ed445 100644
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.hpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.hpp
+@@ -15,6 +15,8 @@
+ #include <IOKit/acpi/IOACPIPlatformDevice.h>
+ #include <IOKit/IOInterruptEventSource.h>
+ #include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOLocks.h>
+ #include <IOKit/hid/IOHIDDevice.h>
+ #include <IOKit/hid/IOHIDElement.h>
+ #include "../../../Dependencies/helpers.hpp"
+@@ -317,6 +319,41 @@ class EXPORT VoodooI2CHIDDevice : public IOHIDDevice {
+     void startInterrupt();
+ 
+     void stopInterrupt();
++
++    /* ---- APIC alias mode (Dell Latitude 5310 ALPS touchpad, TPD1) ----
++     *
++     * The touchpad's GPIO pad (GPP_B3) is PADCFGLOCK'd by the BIOS as level-triggered
++     * with RXINV=0, so the active-low line looks permanently asserted to the GPIO
++     * controller (interrupt storm). The pad is also routed to IOAPIC input 51, which
++     * Windows uses, but macOS' AppleAPIC only manages inputs 0..47.
++     *
++     * Alias mode: ACPI (SSDT) hands this device a spare IOAPIC input k (< 48, edge).
++     * After AppleAPIC programs RTE k, we copy its vector/destination into RTE 51
++     * (active-low, edge), and mask RTE k. Input 51 then raises AppleAPIC's vector for k.
++     * After each read we check the pad's raw RX state and keep draining while the
++     * line is still low (HID-over-I2C keeps INT low while reports are queued).
++     */
++    bool apic_alias = false;
++    UInt32 alias_src_gsi = 0;              // k, from our IOInterruptSpecifiers
++    UInt32 alias_dst_gsi = 0;              // 51, read from pad DW1 INTSEL
++    IOMemoryMap* ioapic_map = NULL;
++    volatile UInt32* ioapic_regs = NULL;
++    IOMemoryMap* pad_map = NULL;
++    volatile UInt32* pad_dw0 = NULL;       // read-only use
++    IOSimpleLock* ioapic_lock = NULL;
++    IOTimerEventSource* drain_timer = NULL;
++    UInt32 alias_irq_count = 0;
++    UInt32 alias_drain_reads = 0;
++
++    void setupApicAlias();
++    void teardownApicAlias();
++    bool programApicAlias();
++    void maskApicAlias();
++    bool aliasLineAsserted();
++    void drainAlias();
++    void drainTimerFired(OSObject* owner, IOTimerEventSource* timer);
++    UInt32 ioapicRead(UInt32 reg);
++    void ioapicWrite(UInt32 reg, UInt32 value);
+ };
+ 
+ 
