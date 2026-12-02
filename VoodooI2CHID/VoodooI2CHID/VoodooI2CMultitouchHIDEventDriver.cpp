@@ -97,12 +97,37 @@ void VoodooI2CMultitouchHIDEventDriver::handleInterruptReport(AbsoluteTime times
     if (report_type == kIOHIDReportTypeInput && readyForReports())
         clock_get_uptime(&last_multi_touch_event);
     
-    // Ignore touchpad interaction(s) shortly after typing
-    if (now_ns - key_time < max_after_typing)
-        return;
+    // Ignore touchpad interaction(s) shortly after typing, but never physical buttons:
+    // the device sends a single release report, and dropping it leaves the button stuck down.
+    if (now_ns - key_time < max_after_typing) {
+        bool button_activity = false;
+        if (digitiser.primaryButton) {
+            VoodooI2CDigitiserTransducer* t0 = OSDynamicCast(VoodooI2CDigitiserTransducer, digitiser.transducers->getObject(0));
+            button_activity = digitiser.primaryButton->getValue() ||
+                              (digitiser.secondaryButton && digitiser.secondaryButton->getValue()) ||
+                              (t0 && t0->physical_button.value());
+        }
+        if (!button_activity)
+            return;
+    }
     
     if (!readyForReports() || report_type != kIOHIDReportTypeInput)
         return;
+
+    if (digitiser.contact_count && report_id == digitiser.contact_count->getReportID() &&
+        digitiser.contact_count->getValue() == 0 && digitiser.current_report == 1) {
+        // A touchpad report with ContactCount 0 that is not a hybrid-mode continuation (we're not in the
+        // middle of a frame): a frame with no fingers at all, e.g. a separate physical button report.
+        // Don't carry over the finger count of the previous touch, or the MT2 simulator keeps getting a
+        // stale "finger up" contact while the button is held, which macOS turns into repeated clicks.
+        digitiser.current_contact_count = 0;
+        digitiser.report_count = 1;
+        for (int i = 0; i < (int)digitiser.transducers->getCount(); i++) {
+            VoodooI2CDigitiserTransducer* t = OSDynamicCast(VoodooI2CDigitiserTransducer, digitiser.transducers->getObject(i));
+            if (t)
+                t->is_valid = false;
+        }
+    }
 
     if (digitiser.contact_count && digitiser.contact_count->getValue()) {
         digitiser.current_contact_count = digitiser.contact_count->getValue();
@@ -122,7 +147,17 @@ void VoodooI2CMultitouchHIDEventDriver::handleInterruptReport(AbsoluteTime times
         event.contact_count = digitiser.current_contact_count;
         event.transducers = digitiser.transducers;
 
-        forwardReport(event, timestamp);
+        VoodooI2CDigitiserTransducer* t0 = OSDynamicCast(VoodooI2CDigitiserTransducer, digitiser.transducers->getObject(0));
+        UInt32 buttons = t0 ? t0->physical_button.value() : 0;
+        bool empty = (event.contact_count == 0);
+
+        // While a separate button is held with no finger on the pad, the device streams identical
+        // reports every ~6 ms. Forward only the first one and any button change.
+        if (!(empty && last_forward_empty && buttons == last_forward_buttons)) {
+            forwardReport(event, timestamp);
+            last_forward_empty = empty;
+            last_forward_buttons = buttons;
+        }
         
         digitiser.report_count = 1;
         digitiser.current_report = 1;
@@ -177,10 +212,14 @@ void VoodooI2CMultitouchHIDEventDriver::handleDigitizerReport(AbsoluteTime times
     if (digitiser.primaryButton) { // there can't be secondary button without primary
         VoodooI2CDigitiserTransducer* transducer = OSDynamicCast(VoodooI2CDigitiserTransducer, digitiser.transducers->getObject(0));
         if (transducer) {
-            setButtonState(&transducer->physical_button, 0, digitiser.primaryButton->getValue(), timestamp);
+            uint64_t btn_now_abs, btn_now_ns;
+            clock_get_uptime(&btn_now_abs);
+            absolutetime_to_nanoseconds(btn_now_abs, &btn_now_ns);
+            UInt32 cur = transducer->physical_button.value();
+            setButtonState(&transducer->physical_button, 0, debounceButton(0, cur, digitiser.primaryButton->getValue(), btn_now_ns), timestamp);
             if (digitiser.secondaryButton) {
                 transducer->has_secondary_button = true;
-                setButtonState(&transducer->physical_button, 1, digitiser.secondaryButton->getValue(), timestamp);
+                setButtonState(&transducer->physical_button, 1, debounceButton(1, cur, digitiser.secondaryButton->getValue(), btn_now_ns), timestamp);
             }
         }
     }
@@ -757,6 +796,19 @@ IOReturn VoodooI2CMultitouchHIDEventDriver::publishMultitouchInterface() {
 exit:
     OSSafeReleaseNULL(multitouch_interface);
     return kIOReturnError;
+}
+
+UInt32 VoodooI2CMultitouchHIDEventDriver::debounceButton(UInt32 bit, UInt32 current, UInt32 raw, uint64_t now_ns) {
+    // Mechanical bounce: a press arriving within 30 ms of this button's (debounced) release is ignored.
+    // Seen on the Dell ALPS pad: release, re-press after 10 ms, release after 15 ms -> a double click.
+    // While a button is held the pad repeats its report every ~6 ms, so a press swallowed here is
+    // picked up again after the window instead of getting stuck released.
+    bool was_down = (current >> bit) & 1;
+    if (was_down && !raw)
+        btn_release_ns[bit & 1] = now_ns;
+    if (!was_down && raw && btn_release_ns[bit & 1] && now_ns - btn_release_ns[bit & 1] < 30000000ULL)
+        return 0;
+    return raw;
 }
 
 inline void VoodooI2CMultitouchHIDEventDriver::setButtonState(DigitiserTransducerButtonState* state, UInt32 bit, UInt32 value, AbsoluteTime timestamp) {

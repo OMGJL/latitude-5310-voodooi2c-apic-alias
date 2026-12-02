@@ -137,6 +137,12 @@ void VoodooI2CHIDDevice::getInputReport() {
     if (!ready_for_input)
         goto exit;
 
+    // A 2-byte report is just the length field with no payload: the device's "nothing to report"
+    // packet (HID over I2C spec; Linux i2c-hid drops these too). The Dell ALPS pad sends them between
+    // multi-finger frames. Passing a 0-byte report up makes the multitouch driver forward a stale frame.
+    if (return_size <= 2)
+        goto exit;
+
     if (return_size > hid_descriptor.wMaxInputLength) {
         // IOLog("%s: Incomplete report %d/%d\n", getName(), hid_descriptor.wMaxInputLength, return_size);
         goto exit;

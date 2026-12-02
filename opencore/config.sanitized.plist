@@ -533,7 +533,7 @@
 				<data>
 				pT4AAA==
 				</data>
-				<key>enable-backlight-registers-alternative-fix</key>
+				<key>enable-backlight-registers-fix</key>
 				<data>
 				AQAAAA==
 				</data>
@@ -1940,7 +1940,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>agdpmod=vit9696 -igfxmpc -igfxcdc -igfxdvmt igfxonln=1 revpatch=sbvmm</string>
+				<string>agdpmod=vit9696 igfxonln=1 revpatch=sbvmm</string>
 				<key>csr-active-config</key>
 				<data>
 				AwAAAA==
@@ -2130,8 +2130,6 @@
 				<string>HfsPlus.efi</string>
 				<key>Enabled</key>
 				<true/>
-				<key>HideVerbose</key>
-				<false/>
 				<key>LoadEarly</key>
 				<false/>
 				<key>Path</key>
@@ -2144,8 +2142,6 @@
 				<string>OpenCanopy.efi</string>
 				<key>Enabled</key>
 				<true/>
-				<key>HideVerbose</key>
-				<false/>
 				<key>LoadEarly</key>
 				<false/>
 				<key>Path</key>
@@ -2158,8 +2154,6 @@
 				<string>OpenRuntime.efi</string>
 				<key>Enabled</key>
 				<true/>
-				<key>HideVerbose</key>
-				<false/>
 				<key>LoadEarly</key>
 				<false/>
 				<key>Path</key>
@@ -2172,8 +2166,6 @@
 				<string>ResetNvramEntry.efi</string>
 				<key>Enabled</key>
 				<true/>
-				<key>HideVerbose</key>
-				<false/>
 				<key>LoadEarly</key>
 				<false/>
 				<key>Path</key>

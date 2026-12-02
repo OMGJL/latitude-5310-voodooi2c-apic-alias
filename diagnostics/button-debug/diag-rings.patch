@@ -1,0 +1,268 @@
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.cpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.cpp
+@@ -127,6 +127,9 @@
+     api->readI2C(report, hid_descriptor.wMaxInputLength);
+ 
+     int return_size = report[0] | report[1] << 8;
++
++    if (diag_ring)
++        diagRecord(report, return_size, hid_descriptor.wMaxInputLength);
+ 
+     if (!return_size) {
+         // IOLog("%s::%s Device sent a 0-length report\n", getName(), name);
+@@ -795,6 +798,9 @@
+         return;
+     }
+ 
++    diag_ring = (UInt8*)IOMalloc(kDiagEntries * kDiagEntrySize);
++    if (diag_ring) bzero(diag_ring, kDiagEntries * kDiagEntrySize);
++
+     apic_alias = true;
+     setProperty("apic-alias", kOSBooleanTrue);
+     setProperty("apic-alias-src-gsi", alias_src_gsi, 32);
+@@ -884,6 +890,7 @@
+     if ((++ticks & 0x1F) == 0) {   // refresh diagnostics every ~8 s of idle watchdog ticks
+         setProperty("apic-alias-irqs", alias_irq_count, 32);
+         setProperty("apic-alias-drain-reads", alias_drain_reads, 32);
++        diagExport();
+     }
+ 
+     drainAlias();
+@@ -898,6 +905,10 @@
+     }
+     if (apic_alias)
+         maskApicAlias();
++    if (diag_ring) {
++        IOFree(diag_ring, kDiagEntries * kDiagEntrySize);
++        diag_ring = NULL;
++    }
+     apic_alias = false;
+     pad_dw0 = NULL;
+     ioapic_regs = NULL;
+@@ -908,3 +919,35 @@
+         ioapic_lock = NULL;
+     }
+ }
++
++/* ---- DIAGNOSTIC: raw report recording ---- */
++void VoodooI2CHIDDevice::diagRecord(const unsigned char* report, int return_size, UInt32 max_len) {
++    UInt8* e = diag_ring + (diag_head % kDiagEntries) * kDiagEntrySize;
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    UInt32 ms = (UInt32)(ns / 1000000ULL);
++    memcpy(e, &ms, 4);
++    UInt16 rs = (UInt16)return_size;
++    memcpy(e + 4, &rs, 2);
++    e[6] = aliasLineAsserted() ? 1 : 0;
++    e[7] = 0;
++    UInt32 n = max_len < (kDiagEntrySize - 8) ? max_len : (kDiagEntrySize - 8);
++    memcpy(e + 8, report, n);
++    diag_head++;
++    diag_total++;
++    if (!return_size)
++        diag_zero++;
++}
++
++void VoodooI2CHIDDevice::diagExport() {
++    if (!diag_ring)
++        return;
++    OSData* d = OSData::withBytes(diag_ring, kDiagEntries * kDiagEntrySize);
++    if (d) {
++        setProperty("diag-ring", d);
++        d->release();
++    }
++    setProperty("diag-head", diag_head, 32);
++    setProperty("diag-total", diag_total, 32);
++    setProperty("diag-zero", diag_zero, 32);
++}
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.hpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.hpp
+@@ -345,6 +345,17 @@
+     UInt32 alias_irq_count = 0;
+     UInt32 alias_drain_reads = 0;
+ 
++    // ---- DIAGNOSTIC: raw input report ring (read-only recording, no behaviour change) ----
++    // Each entry: [0..3] uptime ms, [4..5] return_size, [6] line asserted after read, [7] reserved, [8..39] raw bytes
++    static const UInt32 kDiagEntries = 256;
++    static const UInt32 kDiagEntrySize = 40;
++    UInt8* diag_ring = NULL;
++    UInt32 diag_head = 0;
++    UInt32 diag_total = 0;
++    UInt32 diag_zero = 0;
++    void diagRecord(const unsigned char* report, int return_size, UInt32 max_len);
++    void diagExport();
++
+     void setupApicAlias();
+     void teardownApicAlias();
+     bool programApicAlias();
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
+@@ -85,9 +85,64 @@
+ }
+ 
+ void VoodooI2CMultitouchHIDEventDriver::handleInterruptReport(AbsoluteTime timestamp, IOMemoryDescriptor* report, IOHIDReportType report_type, UInt32 report_id) {
+-    // Touchpad is disabled through ApplePS2Keyboard request
+-    if (ignore_all)
++    UInt8 rc_before = digitiser.report_count, cr_before = digitiser.current_report;
++    UInt8 fate = 0;
++    handleInterruptReportInner(timestamp, report, report_type, report_id, fate);
++
++    if (!mtdiag_ring) {
++        mtdiag_ring = (UInt8*)IOMalloc(1024 * 16);
++        if (!mtdiag_ring)
++            return;
++        bzero(mtdiag_ring, 1024 * 16);
++    }
++    UInt8* e = mtdiag_ring + (mtdiag_head % 1024) * 16;
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    UInt32 ms = (UInt32)(ns / 1000000ULL);
++    memcpy(e, &ms, 4);
++    e[4] = (UInt8)report_id;
++    e[5] = digitiser.contact_count ? (UInt8)digitiser.contact_count->getValue() : 0xFF;
++    e[6] = (UInt8)digitiser.current_contact_count;
++    e[7] = rc_before;
++    e[8] = cr_before;
++    e[9] = fate;
++    VoodooI2CDigitiserTransducer* t0 = digitiser.transducers ? OSDynamicCast(VoodooI2CDigitiserTransducer, digitiser.transducers->getObject(0)) : NULL;
++    e[10] = t0 ? (UInt8)t0->physical_button.value() : 0xFF;
++    e[11] = t0 ? (UInt8)t0->has_secondary_button : 0xFF;
++    e[12] = t0 ? (UInt8)t0->tip_switch.value() : 0xFF;
++    e[13] = digitiser.report_count;
++    e[14] = digitiser.current_report;
++    UInt8 tipmask = 0;
++    for (int ti = 0; digitiser.transducers && ti < 5 && ti < (int)digitiser.transducers->getCount(); ti++) {
++        VoodooI2CDigitiserTransducer* tt = OSDynamicCast(VoodooI2CDigitiserTransducer, digitiser.transducers->getObject(ti));
++        if (tt && tt->tip_switch.value())
++            tipmask |= (1 << ti);
++        if (tt && tt->is_valid)
++            tipmask |= (1 << (ti + 5 > 7 ? 7 : ti + 5)) & 0xE0;
++    }
++    e[15] = tipmask;   // bits 0-4: tip of transducers 0-4, bits 5-7: is_valid of transducers 0-2
++    static UInt8 last_btn = 0;
++    bool interesting = (e[10] != last_btn) || (fate != 4);
++    last_btn = e[10];
++    mtdiag_head++;
++
++    // export every 16 reports, and immediately on a button change or a non-forwarded report
++    if (interesting || (mtdiag_head % 16) == 0) {
++        OSData* d = OSData::withBytes(mtdiag_ring, 1024 * 16);
++        if (d) {
++            setProperty("mtdiag-ring", d);
++            d->release();
++        }
++        setProperty("mtdiag-head", mtdiag_head, 32);
++    }
++}
++
++void VoodooI2CMultitouchHIDEventDriver::handleInterruptReportInner(AbsoluteTime timestamp, IOMemoryDescriptor* report, IOHIDReportType report_type, UInt32 report_id, UInt8& fate) {
++    // Touchpad is disabled through ApplePS2Keyboard request
++    if (ignore_all) {
++        fate = 1;
+         return;
++    }
+     
+     uint64_t now_abs;
+     clock_get_uptime(&now_abs);
+@@ -97,9 +152,9 @@
+     if (report_type == kIOHIDReportTypeInput && readyForReports())
+         clock_get_uptime(&last_multi_touch_event);
+     
+-    // Ignore touchpad interaction(s) shortly after typing, but never physical buttons:
+-    // the device sends a single release report, and dropping it leaves the button stuck down.
++    // Ignore touchpad interaction(s) shortly after typing
+     if (now_ns - key_time < max_after_typing) {
++        // Never drop physical button reports (or the release of a held button) because of typing.
+         bool button_activity = false;
+         if (digitiser.primaryButton) {
+             VoodooI2CDigitiserTransducer* t0 = OSDynamicCast(VoodooI2CDigitiserTransducer, digitiser.transducers->getObject(0));
+@@ -107,19 +162,24 @@
+                               (digitiser.secondaryButton && digitiser.secondaryButton->getValue()) ||
+                               (t0 && t0->physical_button.value());
+         }
+-        if (!button_activity)
++        if (!button_activity) {
++            fate = 2;
+             return;
++        }
+     }
+     
+-    if (!readyForReports() || report_type != kIOHIDReportTypeInput)
++    if (!readyForReports() || report_type != kIOHIDReportTypeInput) {
++        fate = 3;
+         return;
++    }
+ 
+     if (digitiser.contact_count && report_id == digitiser.contact_count->getReportID() &&
+         digitiser.contact_count->getValue() == 0 && digitiser.current_report == 1) {
+-        // A touchpad report with ContactCount 0 that is not a hybrid-mode continuation (we're not in the
+-        // middle of a frame): a frame with no fingers at all, e.g. a separate physical button report.
+-        // Don't carry over the finger count of the previous touch, or the MT2 simulator keeps getting a
+-        // stale "finger up" contact while the button is held, which macOS turns into repeated clicks.
++        // A touchpad report (same report ID as ContactCount) with ContactCount 0 that is not a hybrid-mode
++        // continuation (we're not in the middle of a frame): a frame with no fingers at all, e.g. a separate
++        // physical button report. Don't carry over the finger count of the previous touch.
++        // Note: this ALPS pad also sends empty 2-byte reports (report_id 0) between multi-finger frames;
++        // those must NOT reset anything, or 2-4 finger gestures break.
+         digitiser.current_contact_count = 0;
+         digitiser.report_count = 1;
+         for (int i = 0; i < (int)digitiser.transducers->getCount(); i++) {
+@@ -153,16 +213,20 @@
+ 
+         // While a separate button is held with no finger on the pad, the device streams identical
+         // reports every ~6 ms. Forward only the first one and any button change.
+-        if (!(empty && last_forward_empty && buttons == last_forward_buttons)) {
++        if (empty && last_forward_empty && buttons == last_forward_buttons) {
++            fate = 6;
++        } else {
+             forwardReport(event, timestamp);
+             last_forward_empty = empty;
+             last_forward_buttons = buttons;
++            fate = 4;
+         }
+         
+         digitiser.report_count = 1;
+         digitiser.current_report = 1;
+     } else {
+         digitiser.current_report++;
++        fate = 5;
+     }
+ }
+ 
+@@ -799,10 +863,8 @@
+ }
+ 
+ UInt32 VoodooI2CMultitouchHIDEventDriver::debounceButton(UInt32 bit, UInt32 current, UInt32 raw, uint64_t now_ns) {
+-    // Mechanical bounce: a press arriving within 30 ms of this button's (debounced) release is ignored.
+-    // Seen on the Dell ALPS pad: release, re-press after 10 ms, release after 15 ms -> a double click.
+-    // While a button is held the pad repeats its report every ~6 ms, so a press swallowed here is
+-    // picked up again after the window instead of getting stuck released.
++    // Mechanical bounce: a press arriving within 30 ms of this button's release is ignored.
++    // (Seen on the Dell ALPS pad: release, re-press after 10 ms, release after 15 ms.)
+     bool was_down = (current >> bit) & 1;
+     if (was_down && !raw)
+         btn_release_ns[bit & 1] = now_ns;
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
+@@ -273,11 +273,19 @@
+     virtual IOReturn parseElements(UInt32 usage);
+ 
+  private:
+-    // ---- Separate physical buttons (e.g. Dell ALPS DELL099F: Button 2/3 in the PTP report) ----
+-    uint64_t btn_release_ns[2] = {0, 0};   // time of the last debounced 1->0 per button, for debounce
++    // ---- DIAGNOSTIC: what happens to each input report (read-only recording) ----
++    // entry (16 bytes): [0..3] ms, [4] report_id, [5] contact_count element, [6] current_contact_count after,
++    // [7] report_count before, [8] current_report before, [9] fate, [10] buttons after, [11] has_secondary,
++    // [12] tip_switch of transducer 0, [13] report_count after, [14] current_report after, [15] reserved
++    // fate: 1 ignore_all, 2 after-typing, 3 not ready/not input, 4 forwarded, 5 held (current_report++)
++    // ---- Separate physical button fixes (Dell ALPS DELL099F etc.) ----
++    uint64_t btn_release_ns[2] = {0, 0};   // last 1->0 time per button bit, for debounce
+     bool last_forward_empty = false;       // last forwarded frame had no contacts
+     UInt32 last_forward_buttons = 0;       // button state of the last forwarded frame
+     UInt32 debounceButton(UInt32 bit, UInt32 current, UInt32 raw, uint64_t now_ns);
++    UInt8* mtdiag_ring = NULL;
++    UInt32 mtdiag_head = 0;
++    void handleInterruptReportInner(AbsoluteTime timestamp, IOMemoryDescriptor* report, IOHIDReportType report_type, UInt32 report_id, UInt8& fate);
+     SInt32 absolute_axis_removal_percentage = 15;
+     
+     bool ignore_all;

@@ -4,7 +4,7 @@
 
 我这台 Latitude 5310 的 ALPS I2C 触摸板，在 macOS 下一直没法正常用。用官方 VoodooI2C 要么出现中断风暴（整个系统一卡一卡、光标乱跳，偶尔还会自己点击），要么干脆没反应。可同一台机器上 Windows 一直是好的。
 
-这个仓库是对 VoodooI2CHID 的一个小补丁，外加一个 SSDT。装上以后触摸板就正常了：一到四指手势都能用，不再有中断风暴。下面会讲清楚：机器是什么配置，我们试过哪些办法，为什么那些常规办法在这台机器上注定不行，最后用了什么办法，具体改了哪些地方。最后一节是一步步的操作指南，换一台类似的电脑，人或者 AI 都应该能照着做完。
+这个仓库是对 VoodooI2CHID 的一个小补丁，外加一个 SSDT。装上以后触摸板就正常了：一到四指手势都能用，不再有中断风暴。同一个补丁里还有第二组修复，解决了触摸板下面两个独立按键的问题（见第 3b 节）：单击不会再变成连点。下面会讲清楚：机器是什么配置，我们试过哪些办法，为什么那些常规办法在这台机器上注定不行，最后用了什么办法，具体改了哪些地方。最后一节是一步步的操作指南，换一台类似的电脑，人或者 AI 都应该能照着做完。
 
 > 先提醒一句：补丁里写死了几个这台机器专用的硬件地址。换别的机器**一定**要先核对（第 5 节教你怎么查）。不要把编好的 kext 直接扔到别的型号上碰运气。
 
@@ -104,18 +104,50 @@ macOS 用不了 IOAPIC 第 51 号输入，但 48 以下的输入它用得好好�
 
 - 一到四指手势全都正常：滚动、调度中心、应用展示，BetterTouchTool 自定义的手势也行。
 - 不碰触摸板的时候，中断计数纹丝不动。开机后前 7 分钟，`kernel_task` 一共只用了大约 35 秒 CPU（要是有中断风暴，会是好几分钟）。
-- **还没测：睡眠和唤醒。** 代码里有唤醒后重新配置的逻辑，但写这份文档时还没实际测过。
+- **睡眠和唤醒：这台机器上没法测。** 这台戴尔的固件里，S3 唤醒本身就是坏的：把 BIOS 强制改成 S3 以后，连 Windows 都醒不过来，只会冷启动。macOS 又不支持现代待机。驱动在唤醒时会通过 `startInterrupt()` 重新配置借道，但这段代码在这台机器上从来没有机会跑到。
+
+---
+
+## 3b. 第二个问题：两个独立的物理按键
+
+中断修好以后，手势都很完美，但触摸板下面那两个独立按键不对劲：
+
+- **不碰触摸板**单击一下左键，会变成连点三四下。在输入框里单击一下，会把整段文字都选中。
+- 右键菜单弹出来，马上又消失。
+- 先按住左键、再用手指拖动，开头会多点几下，之后才变成拖动。
+- 手指本来就放在触摸板上的话，单击和拖动都正常。
+
+感觉上像中断风暴，其实不是。我在驱动里加了两个环形缓冲区，记录每一份原始 I2C 报告，以及 VoodooI2C 是怎么处理它的。诊断补丁在 [`diagnostics/button-debug/`](diagnostics/button-debug/)。数据表明，硬件和中断这一层把每一次按下和松开都送到了，内核也一直很空闲。多出来的点击是在更上层的 VoodooI2C 里产生的：
+
+1. **残留的手指数。** 这块触摸板把按键放在触摸板报告里（报告 8，用的是 Button 2/3，没有 Button 1）。纯按键报告的手指数是 0，但 VoodooI2C 只在手指数不为 0 时才更新"当前手指数"。所以只要摸过一次触摸板，它就会一直以为还有"1 根手指"（或者 2 根）。按住按键时，触摸板每隔约 6 毫秒重复发一次报告。于是每 6 毫秒，模拟的 Magic Trackpad 收到一次"有 1 根手指但没碰到"，VoodooInput 里专门负责独立按键的模拟指点杆收到一次"左键按着"。两个设备的说法每秒要对不上 160 次，macOS 就把它们拼成了好几次点击。手指真的放在板上时，两边的说法一致，所以那种情况是正常的。
+2. **按键抖动。** 记录里有一次单击是这样的：松开，10 毫秒后又按下，再过 15 毫秒松开。按一下就变成了一次双击。
+3. **打字过滤。** VoodooI2C 会在按键盘之后短暂地忽略触摸板报告，按键报告也一起被忽略了。而这块触摸板"松开"只报告一次，这一份要是被丢掉，按键就会一直卡在按下的状态。
+4. **空报告。** 多指触摸时，触摸板会夹带只有 2 字节、没有任何内容的报告（`02 00`，是 HID-over-I2C 规范里"没有数据"的占位包）。官方 VoodooI2C 会把它当成 0 字节的报告往上交，结果就是把上一帧再转发一遍。我针对第 1 条的第一版修复把它当成了"没有手指"，结果 2 到 4 指手势全坏了，这才发现了它。
+
+修复全部在 VoodooI2CHID 里，VoodooI2C 主驱动没动：
+
+- 报告 8 里手指数为 0，而且不是一帧的后续报告（驱动不在拼一帧的中途）时，把手指数清零，并把所有触点标记为无效。
+- 没有手指时，内容完全相同的重复帧不再转发，只转发第一份和按键状态变化的那份。
+- 30 毫秒去抖：同一个按键松开后 30 毫秒内又出现的按下，直接忽略。按住期间触摸板会一直报告，所以被误挡掉的按下过了窗口期会重新生效，不会卡在松开的状态。
+- 打字过滤不再丢掉任何带有按键按下的报告，也不丢掉按住的按键松开的那一份。
+- `getInputReport()` 直接丢掉 2 字节及以下的报告（Linux 的 i2c-hid 也是这么做的）。
+
+结果：单击、双击、右键、按住拖动（不管先松手指还是先松按键），以及 1 到 4 指手势，全部正常。
 
 ---
 
 ## 4. 具体改了什么
 
-驱动的改动只在 VoodooI2CHID 的两个文件里。差异文件是 [`apic-alias.patch`](apic-alias.patch)，基于 VoodooI2CHID 的 `a478fd6` 提交（也就是 VoodooI2C v2.9.1 带的那个版本）。改好的完整源码在 [`VoodooI2CHID/`](VoodooI2CHID/)。
+驱动的改动在 VoodooI2CHID 的四个文件里。差异文件是 [`apic-alias.patch`](apic-alias.patch)，基于 VoodooI2CHID 的 `a478fd6` 提交（也就是 VoodooI2C v2.9.1 带的那个版本）。改好的完整源码在 [`VoodooI2CHID/`](VoodooI2CHID/)。
 
 | 文件 | 改动 |
 |---|---|
 | `VoodooI2CHIDDevice.hpp` | 新增成员变量（开关、寄存器映射、锁、补读定时器、计数器）和几个辅助函数 |
-| `VoodooI2CHIDDevice.cpp` | `handleStart()`：在 `startInterrupt()` 之前调用 `setupApicAlias()`。`startInterrupt()`：`enable()` 之后马上写借道表项。`stopInterrupt()`：先屏蔽。`interruptOccured()`：每次读完后补读。`releaseResources()`：清理。文件末尾是新加的这些函数。 |
+| `VoodooI2CHIDDevice.cpp` | `handleStart()`：在 `startInterrupt()` 之前调用 `setupApicAlias()`。`startInterrupt()`：`enable()` 之后马上写借道表项。`stopInterrupt()`：先屏蔽。`interruptOccured()`：每次读完后补读。`releaseResources()`：清理。文件末尾是新加的这些函数。`getInputReport()`：丢掉 2 字节的空报告（见第 3b 节）。 |
+| `VoodooI2CMultitouchHIDEventDriver.hpp` | 去抖用的时间戳，以及"上一次转发的帧"的状态 |
+| `VoodooI2CMultitouchHIDEventDriver.cpp` | 第 3b 节的按键修复：没有手指的帧清零、重复帧不转发、`debounceButton()` 去抖、打字过滤放过按键 |
+
+按键这部分修复和 APIC 借道无关，也不只适用于这台机器。只要触摸板在自己的报告里用 Button 2/3 表示独立按键，这部分修复就会起作用；没有这种按键的触摸板不受影响。
 
 写死的常量在 `.cpp` 文件末尾：
 
@@ -277,6 +309,27 @@ sudo log show --last boot --predicate 'eventMessage CONTAINS "APIC alias"'
 
 如果触摸板能用，但系统还是有点卡，对比一下 `apic-alias-drain-reads` 和 `apic-alias-irqs`。用触摸板时，每次中断多读几次是正常的。不碰触摸板时这个数还在大幅增长，说明中断线卡在了低电平，要去查触摸板的供电和复位流程。
 
+### 第 8 步：独立物理按键（如果你的触摸板有）
+
+按键的修复已经包含在 `apic-alias.patch` 里，不需要改任何常量。按下面几项测试：
+
+1. 不碰触摸板，在输入框里左键单击一下：光标落到点击的位置，不会选中一个词或一整段。
+2. 不碰触摸板，右键单击：菜单弹出来，并且保持打开。
+3. 先按住左键，再用手指拖动：桌面上出现正常的选框。
+4. 双击仍然好用，比如能打开文件夹。
+5. 2 指、3 指、4 指手势照样正常。
+
+如果还有不对的地方，先测量，别急着改代码：
+
+1. 在 `apic-alias.patch` **之上**再打 [`diagnostics/button-debug/diag-rings.patch`](diagnostics/button-debug/diag-rings.patch)，然后编译、安装、重启。这个补丁会加两个只读的环形缓冲区：
+   - 第一个记录最近 256 份原始 I2C 报告，带时间戳和中断线电平。在 ioreg 里 `VoodooI2CHIDDevice` 下面的 `diag-ring` 属性。
+   - 第二个记录多点触控驱动对最近 1024 份报告各做了什么：转发、为了凑齐一帧暂时扣下、作为重复帧跳过，或者被打字过滤丢掉。在 `VoodooI2CPrecisionTouchpadHIDEventDriver` 下面的 `mtdiag-ring` 属性。
+2. 运行 `sudo bash diagnostics/button-debug/run2.sh`。它会用语音念出每一步要做什么（摸、点、拖……），每一步之后存一份 ioreg 快照，最后自动重启。这样光标乱跑的时候，你也不用费劲去点重启。
+3. 解码：`python3 decode.py dev-N.plist` 看原始报告，`python3 decode2.py mt-N.plist` 看每份报告的去向和当时的按键状态。对比原始报告里的按键变化，和驱动实际转发出去的有没有对上。
+4. 测完把诊断补丁去掉。它每收到 16 份报告就要导出一个 16 KB 的属性。
+
+解码脚本假定的报告格式（这块触摸板）：`长度(2) 报告ID(1) 标志(1：按下、可信、触点编号) X(2) Y(2) 扫描时间(2) 手指数(1) 按键(1：第 0 位 = Button 2 = 左键，第 1 位 = Button 3 = 右键)`。你的触摸板要先对照自己的报告描述符（ioreg 里的 `ReportDescriptor`）核对一遍。
+
 ---
 
 ## 仓库里的文件
@@ -293,12 +346,22 @@ opencore/config-snippet.plist     只包含本方案需要的那几项
 diagnostics/padregs.nsh           读引脚寄存器的 UEFI Shell 脚本（只读）
 diagnostics/padregs-latitude5310.txt   我这台机器读出来的结果
 diagnostics/check-apic-alias.sh   macOS 下的检查脚本（只读）
+diagnostics/button-debug/         diag-rings.patch（可选，只读的环形缓冲区）、run2.sh（带语音提示的测试，跑完自动重启）、decode.py、decode2.py
 ```
+
+## 这台机器的其他注意事项
+
+下面几条和触摸板修复无关，但都花了我不少时间，也许能帮你省点事：
+
+- **OpenCore 1.0.8 在这台机器上开机就内核崩溃**（`Unable to find driver for this platform: "ACPI"`，每次都能复现）。同样的配置换回 1.0.7 的文件就能正常启动，所以我留在 1.0.7。
+- **macOS 26.7 让背光修复失效了。** WhateverGreen 的 `enable-backlight-registers-alternative-fix`（`-igfxblt`）在 26.7.x 上不再生效，开机后内屏背光要黑好几分钟。换回老的 `enable-backlight-registers-fix`（`-igfxblr`）就好了。参见 [acidanthera/bugtracker#2560](https://github.com/acidanthera/bugtracker/issues/2560)。
+- **睡眠用不了。** 固件里的 S3 唤醒是坏的。Setup 变量 `0x14` 是 Sleep Mode：`0` 是强制 S3，`1` 是交给系统自动选择（也就是现代待机）。设成强制 S3 后，连 Windows 也醒不过来。我把它保留在默认的 `1`。
+- 启动参数 `-igfxcdc` 和 `-igfxdvmt` 只对 Ice Lake 有用，在这台 Comet Lake 的核显上不起任何作用。
 
 ## 致谢和许可
 
 - [VoodooI2C](https://github.com/VoodooI2C/VoodooI2C)，作者 Alexandre Daoud、CoolStar 和其他贡献者。VoodooI2CHID 采用 GPL-2.0 许可，本补丁也一样（见 `LICENSE`）。
 - [OpenCore](https://github.com/acidanthera/OpenCorePkg)、[MacKernelSDK](https://github.com/acidanthera/MacKernelSDK)，来自 acidanthera。
-- 排查过程、寄存器读取和补丁，是我和 Claude（Anthropic 的 AI）花了好几轮长对话一起完成的。其中几个设计细节（在复位前重新配置、补读次数上限、不可缓存映射）来自 Gemini 的一轮审查意见。
+- 排查过程、寄存器读取和补丁，是我和 Claude（Anthropic 的 AI）花了好几轮长对话一起完成的。其中几个设计细节（在复位前重新配置、补读次数上限、不可缓存映射）来自 Gemini 的一轮审查意见。排查按键问题时，Gemini 也帮忙出了主意：建议了该记录哪些数据，确认了空报告的判断，在最底层直接丢掉 `02 00` 报告也是它的建议。
 
 不提供任何担保。这个驱动会从 kext 里直接写 IOAPIC 寄存器。在我这台机器上没问题；用在你的机器上之前，请先读完第 5 节。

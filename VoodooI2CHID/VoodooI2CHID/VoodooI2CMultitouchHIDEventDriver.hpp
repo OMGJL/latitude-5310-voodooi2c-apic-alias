@@ -273,6 +273,11 @@ class EXPORT VoodooI2CMultitouchHIDEventDriver : public IOHIDEventService {
     virtual IOReturn parseElements(UInt32 usage);
 
  private:
+    // ---- Separate physical buttons (e.g. Dell ALPS DELL099F: Button 2/3 in the PTP report) ----
+    uint64_t btn_release_ns[2] = {0, 0};   // time of the last debounced 1->0 per button, for debounce
+    bool last_forward_empty = false;       // last forwarded frame had no contacts
+    UInt32 last_forward_buttons = 0;       // button state of the last forwarded frame
+    UInt32 debounceButton(UInt32 bit, UInt32 current, UInt32 raw, uint64_t now_ns);
     SInt32 absolute_axis_removal_percentage = 15;
     
     bool ignore_all;

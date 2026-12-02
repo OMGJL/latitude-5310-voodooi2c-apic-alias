@@ -4,7 +4,7 @@
 
 The ALPS I2C trackpad on my Latitude 5310 never worked properly under macOS. With the stock VoodooI2C it either flooded the system with interrupts (everything stutters, the cursor jumps, sometimes phantom clicks), or it did nothing at all. Windows was fine the whole time.
 
-This repo is a small patch to VoodooI2CHID plus one SSDT that makes it work. It's been running well with 1 to 4 finger gestures and no interrupt flood. Below is what the machine is, what we tried, why the obvious fixes can't work on this laptop, and exactly what we changed. The last part is a step-by-step guide that you (or an AI agent) should be able to follow on a similar laptop.
+This repo is a small patch to VoodooI2CHID plus one SSDT that makes it work. It's been running well with 1 to 4 finger gestures and no interrupt flood. A second set of fixes in the same patch makes the two separate physical buttons under the pad behave (section 3b): no more one-click-becomes-four. Below is what the machine is, what we tried, why the obvious fixes can't work on this laptop, and exactly what we changed. The last part is a step-by-step guide that you (or an AI agent) should be able to follow on a similar laptop.
 
 > Heads up: the patch has a few hardware addresses baked in for this exact laptop. On another machine you **must** check them first (section 5 shows how). Don't drop the prebuilt kext onto a different model and hope.
 
@@ -104,18 +104,50 @@ The entries get reprogrammed in `startInterrupt()`. That runs at boot and after 
 
 - 1, 2, 3, 4 finger gestures all work (scrolling, Mission Control, App Exposé, BetterTouchTool custom gestures).
 - Idle interrupt count doesn't move. `kernel_task` used about 35 s of CPU in the first 7 minutes after boot (a storm would be minutes).
-- **Not tested yet: sleep/wake.** The code re-arms on wake, but I haven't tested it at the time of writing.
+- **Sleep/wake: can't be tested on this laptop.** S3 resume is broken in this Dell's firmware: even Windows with the BIOS forced to S3 never wakes, it cold boots. And macOS can't use Modern Standby. The driver re-arms the alias in `startInterrupt()` on wake, but that path has never run here.
+
+---
+
+## 3b. Second problem: the two physical buttons
+
+With the interrupt fixed, gestures were perfect, but the two separate buttons under the pad misbehaved:
+
+- One click on the left button, **without** a finger on the pad, became 3–4 clicks (one click in a text field selected the whole paragraph).
+- The right-click menu popped up and disappeared straight away.
+- Pressing and holding the left button and *then* dragging a finger gave a few extra clicks before the drag took over.
+- With a finger already resting on the pad, clicks and drags were normal.
+
+It felt like a "storm", but it wasn't one. I recorded every raw I2C report and what VoodooI2C did with it, using two ring buffers in the driver; the patch is in [`diagnostics/button-debug/`](diagnostics/button-debug/). That showed the hardware and the interrupt path deliver every press and every release, and the kernel stays idle. The extra clicks were made further up, in VoodooI2C:
+
+1. **Stale finger count.** This pad reports its buttons as Button 2/3 in the touchpad report (report 8, no Button 1). A button-only report has ContactCount = 0. VoodooI2C only updates its "current contact count" when ContactCount is non-zero, so after any touch it kept saying "1 finger" (or 2). While a button was held the pad repeats its report every ~6 ms, so every 6 ms the virtual Magic Trackpad got "one finger, not touching", and the virtual trackpoint (which carries separate buttons in VoodooInput) got "left button down". macOS saw the two devices disagree 160 times a second and made several clicks out of it. With a real finger on the pad the two agree, which is why that case worked.
+2. **Switch bounce.** One recorded click: release, re-press 10 ms later, release 15 ms later. That's a double click from one press.
+3. **Typing filter.** VoodooI2C drops touchpad reports for a short time after a key press. That also dropped button reports. The pad sends a release exactly once, so a dropped release would leave the button stuck down.
+4. **Empty reports.** During multi-finger touches the pad sends 2-byte reports with no payload (`02 00`, the "nothing to report" packet of the HID-over-I2C spec). Stock VoodooI2C passes them up as a 0-byte report, which re-forwards the previous frame. My first fix for (1) treated them as "no fingers" and broke 2–4 finger gestures, which is how I found them.
+
+Fixes (all in VoodooI2CHID, VoodooI2C core untouched):
+
+- A report-8 frame with ContactCount 0 that isn't a hybrid-mode continuation (the driver isn't in the middle of a frame) resets the contact count to 0 and marks all contacts invalid.
+- While no finger is down, identical repeated frames aren't forwarded; only the first one and button changes are.
+- 30 ms debounce: a press within 30 ms of that button's release is ignored. While held, the pad keeps reporting, so a swallowed press comes back after the window instead of getting stuck.
+- The typing filter never drops a report that has a button down, or the release of a held button.
+- `getInputReport()` drops reports of 2 bytes or less (Linux's i2c-hid does the same).
+
+Result: single clicks, double clicks, right click, click-and-drag with either release order, and 1–4 finger gestures all behave normally.
 
 ---
 
 ## 4. What exactly changed
 
-All the driver changes are in two files of VoodooI2CHID. The diff is [`apic-alias.patch`](apic-alias.patch), applied against VoodooI2CHID commit `a478fd6` (the one VoodooI2C v2.9.1 ships). The patched source is in [`VoodooI2CHID/`](VoodooI2CHID/).
+All the driver changes are in four files of VoodooI2CHID. The diff is [`apic-alias.patch`](apic-alias.patch), applied against VoodooI2CHID commit `a478fd6` (the one VoodooI2C v2.9.1 ships). The patched source is in [`VoodooI2CHID/`](VoodooI2CHID/).
 
 | File | Change |
 |---|---|
 | `VoodooI2CHIDDevice.hpp` | New members (`apic_alias`, mappings, lock, drain timer, counters) and helper methods |
-| `VoodooI2CHIDDevice.cpp` | `handleStart()`: calls `setupApicAlias()` before `startInterrupt()`. `startInterrupt()`: programs the alias right after `enable()`. `stopInterrupt()`: masks it first. `interruptOccured()`: drains after each read. `releaseResources()`: tears down. Plus the new functions at the end of the file. |
+| `VoodooI2CHIDDevice.cpp` | `handleStart()`: calls `setupApicAlias()` before `startInterrupt()`. `startInterrupt()`: programs the alias right after `enable()`. `stopInterrupt()`: masks it first. `interruptOccured()`: drains after each read. `releaseResources()`: tears down. Plus the new functions at the end of the file. `getInputReport()`: drops empty 2-byte reports (section 3b). |
+| `VoodooI2CMultitouchHIDEventDriver.hpp` | Debounce timestamps and "last forwarded frame" state |
+| `VoodooI2CMultitouchHIDEventDriver.cpp` | The button fixes from section 3b: zero-contact frame reset, repeat suppression, `debounceButton()`, typing-filter exemption |
+
+The button fixes don't depend on the APIC alias and aren't specific to this laptop. They only do anything on a pad that reports separate buttons (Button 2/3) in its touchpad report.
 
 Hardcoded constants, at the bottom of the `.cpp`:
 
@@ -266,6 +298,25 @@ sudo log show --last boot --predicate 'eventMessage CONTAINS "APIC alias"'
 
 If the trackpad works but the system still feels choppy, compare `apic-alias-drain-reads` with `apic-alias-irqs`. A few drain reads per interrupt is normal while touching. Big numbers while idle mean the line is stuck low, so look at the trackpad's power/reset sequence.
 
+### Step 8: Separate physical buttons (if your pad has them)
+
+The button fixes are already in `apic-alias.patch` and need no constants. Test them:
+
+1. No finger on the pad: one left click in a text field should put the cursor there, not select a word or paragraph.
+2. No finger on the pad: a right click should open the menu and the menu should stay open.
+3. Hold the left button, then drag with a finger: a normal selection rectangle on the desktop.
+4. Double click still works (open a folder).
+5. 2, 3 and 4 finger gestures still work.
+
+If something is still off, measure before changing anything:
+
+1. Apply [`diagnostics/button-debug/diag-rings.patch`](diagnostics/button-debug/diag-rings.patch) **on top of** `apic-alias.patch`, build, install, reboot. This adds two read-only ring buffers. The first holds the last 256 raw I2C reports, with timestamp and line level, read through ioreg on `VoodooI2CHIDDevice` as `diag-ring`. The second holds what happened to each of the last 1024 reports in the multitouch driver: forwarded, held for a multi-report frame, suppressed, or dropped by the typing filter. That one is `mtdiag-ring` on `VoodooI2CPrecisionTouchpadHIDEventDriver`.
+2. Run `sudo bash diagnostics/button-debug/run2.sh`. It says each step out loud (touch, click, drag…), takes ioreg snapshots after each step, then reboots, so you don't have to fight a misbehaving pointer to restart.
+3. Decode with `python3 decode.py dev-N.plist` (raw reports) and `python3 decode2.py mt-N.plist` (per-report fate and button state). Compare button changes in the raw reports against what was forwarded.
+4. Remove the diagnostic patch afterwards. It exports a 16 KB property every 16 reports.
+
+Report byte layout used by the decoders, for this pad: `len(2) id(1) flags(1: tip, confidence, contact id) X(2) Y(2) scantime(2) contactcount(1) buttons(1: bit0 = Button 2 = left, bit1 = Button 3 = right)`. Check yours against your report descriptor (`ReportDescriptor` in ioreg).
+
 ---
 
 ## Files in this repo
@@ -282,12 +333,22 @@ opencore/config-snippet.plist     only the entries needed for this fix
 diagnostics/padregs.nsh           UEFI shell script to dump the pad registers (read-only)
 diagnostics/padregs-latitude5310.txt   my dump
 diagnostics/check-apic-alias.sh   read-only macOS check script
+diagnostics/button-debug/         diag-rings.patch (optional, read-only ring buffers), run2.sh (guided test + auto reboot), decode.py, decode2.py
 ```
+
+## Other notes for this laptop
+
+These aren't part of the trackpad fix, but cost me time and may save you some:
+
+- **OpenCore 1.0.8 panics at boot** on this machine (`Unable to find driver for this platform: "ACPI"`, reproducible). The same config with the 1.0.7 binaries boots fine, so I'm staying on 1.0.7.
+- **macOS 26.7 broke the backlight fix.** WhateverGreen's `enable-backlight-registers-alternative-fix` (`-igfxblt`) no longer applies on 26.7.x and the internal panel's backlight stayed off for minutes after boot. Switching to the older `enable-backlight-registers-fix` (`-igfxblr`) fixed it. See [acidanthera/bugtracker#2560](https://github.com/acidanthera/bugtracker/issues/2560).
+- **No working sleep.** S3 resume is broken in the firmware (Setup var `0x14` = Sleep Mode, `0` = Force S3, `1` = OS Automatic/Modern Standby; with Force S3 even Windows can't wake). I left it at the default `1`.
+- The boot-args `-igfxcdc` and `-igfxdvmt` are Ice Lake only and do nothing on this Comet Lake iGPU.
 
 ## Credits and license
 
 - [VoodooI2C](https://github.com/VoodooI2C/VoodooI2C) by Alexandre Daoud, CoolStar, and contributors. VoodooI2CHID is GPL-2.0, and so is this patch (see `LICENSE`).
 - [OpenCore](https://github.com/acidanthera/OpenCorePkg), [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK), acidanthera.
-- Debugging, the register dumps and the patch were done together with Claude (Anthropic's AI) over a few long sessions. A couple of design points (re-arming before reset, the drain cap, uncached mappings) came out of a review round with Gemini.
+- Debugging, the register dumps and the patch were done together with Claude (Anthropic's AI) over a few long sessions. A couple of design points (re-arming before reset, the drain cap, uncached mappings) came out of a review round with Gemini. For the button problem, Gemini also suggested which fields to record and confirmed the empty-report diagnosis; dropping `02 00` reports at the source was its suggestion.
 
 No warranty. This pokes IOAPIC registers from a kext. It works here; on your machine, read section 5 first.
